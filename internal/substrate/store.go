@@ -1,8 +1,9 @@
 package substrate
 
 import (
-	"bufio"
+	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 )
@@ -50,12 +51,12 @@ func Append(path string, obs Observation) error {
 	return err
 }
 
-// Tail reads the last n observations from an observations file. JSONL
-// has no line index to seek by, so this still reads the whole file
-// linearly, but keeps only the last n decoded rows in memory rather
-// than the whole file's content — bounded memory for Gate's per-turn
-// read, not a full-file load on every UserPromptSubmit call. A missing
-// file returns an empty slice, not an error.
+// Tail reads the last n observations from an observations file. It reads
+// backwards from EOF in a window that doubles until it holds n decodable
+// rows or covers the whole file, so the cost tracks n rather than file size
+// (the file only grows; a front-to-back scan took seconds at 500k lines).
+// Undecodable lines are skipped. A missing file returns an empty slice, not
+// an error.
 func Tail(path string, n int) ([]Observation, error) {
 	f, err := os.Open(path)
 	if os.IsNotExist(err) {
@@ -65,21 +66,60 @@ func Tail(path string, n int) ([]Observation, error) {
 		return nil, err
 	}
 	defer f.Close()
-
-	buf := make([]Observation, 0, n)
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for sc.Scan() {
-		var o Observation
-		if json.Unmarshal(sc.Bytes(), &o) != nil {
-			continue
-		}
-		if len(buf) < n {
-			buf = append(buf, o)
-			continue
-		}
-		copy(buf, buf[1:])
-		buf[n-1] = o
+	if n <= 0 {
+		return nil, nil
 	}
-	return buf, sc.Err()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	size := st.Size()
+
+	window := int64(n) * 512
+	if window < 64*1024 {
+		window = 64 * 1024
+	}
+	for {
+		if window > size {
+			window = size
+		}
+		start := size - window
+		data := make([]byte, window)
+		if _, err := f.ReadAt(data, start); err != nil && err != io.EOF {
+			return nil, err
+		}
+		// A window that starts mid-file begins inside a line: drop that
+		// partial line.
+		if start > 0 {
+			if nl := bytes.IndexByte(data, '\n'); nl >= 0 {
+				data = data[nl+1:]
+			} else {
+				data = nil
+			}
+		}
+		var rows []Observation
+		for len(data) > 0 {
+			line := data
+			if nl := bytes.IndexByte(data, '\n'); nl >= 0 {
+				line, data = data[:nl], data[nl+1:]
+			} else {
+				data = nil
+			}
+			if len(line) == 0 {
+				continue
+			}
+			var o Observation
+			if json.Unmarshal(line, &o) != nil {
+				continue
+			}
+			rows = append(rows, o)
+		}
+		if len(rows) >= n || start == 0 {
+			if len(rows) > n {
+				rows = rows[len(rows)-n:]
+			}
+			return rows, nil
+		}
+		window *= 2
+	}
 }

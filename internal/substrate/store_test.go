@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestAppendWritesOneLinePerCall(t *testing.T) {
@@ -117,5 +120,69 @@ func TestStateDirRespectsXDGStateHome(t *testing.T) {
 	}
 	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
 		t.Errorf("StateDir() did not create %q", dir)
+	}
+}
+
+func TestTailSkipsUndecodableLinesAcrossWindowGrowth(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "observations.jsonl")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 3 valid rows, then a long run of garbage bigger than the initial window,
+	// then 2 valid rows: Tail(5) must grow its window past the garbage.
+	for _, id := range []string{"a", "b", "c"} {
+		b, _ := json.Marshal(Observation{ID: id, SignalType: SignalEditRecorded})
+		f.Write(append(b, '\n'))
+	}
+	for i := 0; i < 3000; i++ {
+		f.WriteString("not json, padding padding padding padding padding padding\n")
+	}
+	for _, id := range []string{"d", "e"} {
+		b, _ := json.Marshal(Observation{ID: id, SignalType: SignalEditRecorded})
+		f.Write(append(b, '\n'))
+	}
+	f.Close()
+
+	got, err := Tail(path, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, o := range got {
+		ids = append(ids, o.ID)
+	}
+	if want := "a,b,c,d,e"; strings.Join(ids, ",") != want {
+		t.Errorf("got %v, want %s", ids, want)
+	}
+}
+
+// Guards the hot path: nudge runs on every prompt, and the file only grows.
+func TestTailLargeFileIsFast(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "observations.jsonl")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := bufio.NewWriter(f)
+	const rows = 500_000
+	for i := 0; i < rows; i++ {
+		b, _ := json.Marshal(Observation{ID: strconv.Itoa(i), SignalType: SignalEditRecorded})
+		w.Write(append(b, '\n'))
+	}
+	w.Flush()
+	f.Close()
+
+	start := time.Now()
+	got, err := Tail(path, 1000)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1000 || got[0].ID != strconv.Itoa(rows-1000) || got[999].ID != strconv.Itoa(rows-1) {
+		t.Fatalf("wrong rows: len=%d first=%s last=%s", len(got), got[0].ID, got[len(got)-1].ID)
+	}
+	if elapsed > 100*time.Millisecond {
+		t.Errorf("Tail on %d-row file took %v, want <100ms", rows, elapsed)
 	}
 }
