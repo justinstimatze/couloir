@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.4] — 2026-09-29
+
+`couloir nudge` no longer slows every prompt as the substrate grows. `substrate.Tail` decoded the
+whole `observations.jsonl` on each `UserPromptSubmit` and shifted a 1,000-row buffer per line, so at
+234 MB (541k lines) it took about 4 s serially and 10.9 s when 20 hooks ran in parallel under memory
+pressure, and got slower daily. It now reads backwards from EOF in a window that doubles until it
+holds the requested rows, so cost follows the row count instead of the file size: about 0.01 s on the
+same 234 MB file. Undecodable lines are still skipped. Two tests pin it: a 500k-line fixture that
+must return the right 1,000 rows in under 100 ms, and a garbage run longer than the initial window.
+
+`observations.jsonl` is still never rotated or compacted, so it grows without bound. Nothing on the
+nudge path depends on its size any more.
+
 ## [0.1.3] — 2026-09-03
 
 One new row (`u1`) closing the one gap left after cross-checking couloir's own ladder against a
